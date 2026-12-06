@@ -196,6 +196,7 @@ You supply the APK (e.g. from your device or an APK mirror); none is downloaded.
 
 ```bash
 cp docker-compose.example.yml docker-compose.yml   # gitignored: holds your credentials
+tools/extract_secrets.sh <onecta.apk|.xapk> docker-compose.yml   # sets DAIKIN_CLIENT_SECRET
 $EDITOR docker-compose.yml                          # DAIKIN_EMAIL/PASSWORD, MQTT_*, TZ
 podman compose up -d                                # or: docker compose up -d
 podman logs -f ha-onecta
@@ -203,6 +204,11 @@ podman logs -f ha-onecta
 
 Entities appear in Home Assistant under devices named after your units, plus an
 **Onecta Bridge** device for health.
+
+A prebuilt multi-arch image (amd64 + arm64) is published to
+`ghcr.io/ftagsold/ha_onecta:latest`. To use it instead of building locally,
+replace the `build:` block in `docker-compose.yml` with
+`image: ghcr.io/ftagsold/ha_onecta:latest`.
 
 > [!IMPORTANT]
 > In a compose file, write a literal `$` in any value as `$$`. Otherwise compose
