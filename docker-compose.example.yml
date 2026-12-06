@@ -1,0 +1,59 @@
+# Template compose file. Copy to docker-compose.yml and fill in real values.
+#
+#   cp docker-compose.example.yml docker-compose.yml
+#   # edit docker-compose.yml, then:
+#   podman compose up -d        (or: docker compose up -d)
+#
+# docker-compose.yml is gitignored because it holds your credentials.
+
+services:
+  ha-onecta:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: ha-onecta
+    container_name: ha-onecta
+    restart: unless-stopped
+    environment:
+      # --- Daikin account (your personal login) ---
+      # NOTE: a literal '$' in any value must be doubled to '$$' here, otherwise
+      # compose treats it as a variable reference and silently strips it.
+      DAIKIN_EMAIL: "<YOUR_DAIKIN_EMAIL>"
+      DAIKIN_PASSWORD: "<YOUR_DAIKIN_PASSWORD>"
+      # headless = log in with email/password automatically.
+      # interactive = one-time browser bootstrap (see README), then switch back.
+      AUTH_MODE: "headless"
+
+      # --- Daikin app client ---
+      # The client_id is compiled in. The client_secret is NOT shipped: extract
+      # it from your own copy of the Onecta app, which fills in the line below:
+      #   cp docker-compose.example.yml docker-compose.yml
+      #   tools/extract_secrets.sh <onecta.apk|.xapk> docker-compose.yml
+      # (a literal '$' in the value must be doubled to '$$')
+      DAIKIN_CLIENT_SECRET: "<DAIKIN_CLIENT_SECRET>"
+      # Override the client_id only if Daikin rotates it:
+      # DAIKIN_CLIENT_ID: "<CLIENT_ID>"
+
+      # --- MQTT broker (e.g. the Mosquitto add-on) ---
+      MQTT_HOST: "<MQTT_HOST>"
+      MQTT_PORT: "1883"
+      MQTT_USERNAME: "<MQTT_USERNAME>"
+      MQTT_PASSWORD: "<MQTT_PASSWORD>"
+      MQTT_DISCOVERY_PREFIX: "homeassistant"
+      MQTT_BASE_TOPIC: "daikin_onecta"
+
+      # --- Home Assistant long-term statistics (optional; energy history) ---
+      # HA_URL: "http://<HA_HOST>:8123"
+      # HA_TOKEN: "<HA_LONG_LIVED_TOKEN>"   # of an admin user
+
+      # --- Behaviour ---
+      # Log timezone. Energy statistics use the timezone configured in HA.
+      TZ: "Europe/Berlin"
+      POLL_INTERVAL_SECONDS: "300"
+      RUST_LOG: "info"
+      TOKEN_STORE_PATH: "/data/tokens.json"
+    volumes:
+      - onecta-data:/data
+
+volumes:
+  onecta-data:

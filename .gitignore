@@ -1,0 +1,23 @@
+# Build output
+/target
+
+# Secrets — real compose file with credentials. Never commit.
+docker-compose.yml
+docker-compose.override.yml
+.env
+
+# Runtime data (persisted tokens etc.)
+/data
+
+# Node deps for the browser login engine
+browser/node_modules
+
+
+# APK and reverse-engineering scratch artifacts
+*.xapk
+*.apk
+/scratchpad
+/re-artifacts
+
+# OS / editor
+.DS_Store

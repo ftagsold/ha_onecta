@@ -1,0 +1,13 @@
+{
+  "name": "ha-onecta-browser",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Headless-browser login engine for ha-onecta",
+  "main": "login.js",
+  "dependencies": {
+    "playwright-core": "1.49.1"
+  },
+  "optionalDependencies": {
+    "tesseract.js": "5.1.1"
+  }
+}

@@ -1,0 +1,24 @@
+# Podman Quadlet unit. Install to ~/.config/containers/systemd/ (rootless) or
+# /etc/containers/systemd/ (rootful), then:
+#   systemctl --user daemon-reload
+#   systemctl --user start ha-onecta
+#
+# Secrets are read from an environment file you create (chmod 600), so they do
+# not live in this unit. Build the image first: podman build -t ha-onecta .
+
+[Unit]
+Description=Daikin Onecta -> Home Assistant MQTT bridge
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=localhost/ha-onecta:latest
+ContainerName=ha-onecta
+EnvironmentFile=%h/.config/ha-onecta/ha-onecta.env
+Volume=onecta-data:/data
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
