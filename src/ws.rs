@@ -14,22 +14,33 @@
 //! "snap back" after a command.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use futures_util::StreamExt;
+use anyhow::{anyhow, bail, Context, Result};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION, USER_AGENT};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tracing::{debug, info, warn};
 
 use crate::auth::Authenticator;
 use crate::ha::HaBridge;
 use crate::ha_stats::EnergyUpdate;
 use crate::model::is_energy_characteristic;
+use crate::retry::Backoff;
+
+/// Connect deadline (TCP + TLS + upgrade).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// We ping this often, so a live server always has something to answer.
+const PING_EVERY: Duration = Duration::from_secs(30);
+/// No frame at all for this long: the connection is dead (half-open).
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// A connection that lived this long counts as healthy (backoff resets).
+const STABLE_AFTER: Duration = Duration::from_secs(60);
 
 /// Connect and stay connected, reconnecting with backoff on any failure.
 pub async fn run(
@@ -38,17 +49,17 @@ pub async fn run(
     bridge: Arc<Mutex<HaBridge>>,
     stats_tx: Sender<EnergyUpdate>,
 ) {
-    let mut backoff = Duration::from_secs(5);
+    let mut backoff = Backoff::new(Duration::from_secs(5), Duration::from_secs(300));
     loop {
+        let started = Instant::now();
         match connect_and_listen(&ws_base, &auth, &bridge, &stats_tx).await {
-            Ok(()) => {
-                debug!("websocket closed; reconnecting");
-                backoff = Duration::from_secs(5);
-            }
-            Err(e) => warn!(error = %e, "websocket error; reconnecting"),
+            Ok(()) => debug!("websocket closed; reconnecting"),
+            Err(e) => warn!(error = %format!("{e:#}"), "websocket error; reconnecting"),
         }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(60));
+        if started.elapsed() >= STABLE_AFTER {
+            backoff.reset();
+        }
+        tokio::time::sleep(backoff.next_delay()).await;
     }
 }
 
@@ -73,20 +84,48 @@ async fn connect_and_listen(
         .headers_mut()
         .insert(USER_AGENT, HeaderValue::from_static("ha-onecta"));
 
-    let (mut stream, _) = tokio_tungstenite::connect_async(request)
+    let connect = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request))
         .await
-        .context("WS connect")?;
+        .map_err(|_| anyhow!("WS connect timed out"))?;
+    let mut stream = match connect {
+        Ok((stream, _)) => stream,
+        Err(WsError::Http(resp)) if resp.status() == StatusCode::UNAUTHORIZED => {
+            // Token rejected: refresh it before the next attempt.
+            auth.lock().await.invalidate();
+            bail!("WS connect rejected the access token (401)");
+        }
+        Err(e) => return Err(anyhow::Error::new(e).context("WS connect")),
+    };
     info!("websocket connected");
 
-    while let Some(msg) = stream.next().await {
-        match msg.context("WS read")? {
-            Message::Text(text) => {
-                if let Err(e) = handle_message(&text, bridge, stats_tx).await {
-                    debug!(error = %e, "failed to apply WS message");
+    let mut ping = tokio::time::interval(PING_EVERY);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping.tick().await; // the first tick is immediate
+    let mut last_frame = Instant::now();
+    loop {
+        tokio::select! {
+            msg = stream.next() => {
+                let Some(msg) = msg else { break };
+                last_frame = Instant::now();
+                match msg.context("WS read")? {
+                    Message::Text(text) => {
+                        if let Err(e) = handle_message(&text, bridge, stats_tx).await {
+                            debug!(error = %e, "failed to apply WS message");
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {} // Ping is auto-ponged by tungstenite; ignore Binary/Pong.
                 }
             }
-            Message::Close(_) => break,
-            _ => {} // Ping is auto-ponged by tungstenite; ignore Binary/Pong.
+            _ = ping.tick() => {
+                if last_frame.elapsed() >= IDLE_TIMEOUT {
+                    bail!("no WS traffic for {}s; connection presumed dead", IDLE_TIMEOUT.as_secs());
+                }
+                stream
+                    .send(Message::Ping(Vec::new()))
+                    .await
+                    .context("WS ping")?;
+            }
         }
     }
     Ok(())

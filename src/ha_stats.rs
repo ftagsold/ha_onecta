@@ -46,6 +46,7 @@ use crate::config::{MqttConfig, Settings};
 use crate::ha::{energy_unique_id, remove_period_sensor};
 use crate::meters::{self, MeterDef, SeriesKey};
 use crate::model::{self, Bucket, EnergySeries, ENERGY_CHARACTERISTICS};
+use crate::retry::{with_timeout, Backoff};
 use crate::stats_plan::{self, Arrays, Hourly, Row, Stored, HOUR};
 
 type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -58,6 +59,10 @@ const IMPORT_CHUNK: usize = 2000;
 const COMPILE_MARGIN: i64 = 600;
 /// Smallest running-total difference worth an adjustment (kWh).
 const EPS_ADJUST: f64 = 0.0005;
+/// Connect + authenticate deadline for the HA WebSocket.
+const HA_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Deadline for one HA WebSocket command (statistics reads can be large).
+const HA_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// An energy characteristic (`consumptionData` / `outputData`) of one
 /// management point: from a reconcile poll, or pushed over the Onecta WebSocket.
@@ -102,6 +107,10 @@ pub fn energy_updates(devices: &Value) -> Vec<EnergyUpdate> {
 
 /// Consume energy updates, publish the meters, and keep their statistics in
 /// step with the cloud. Drains the channel if HA is not configured.
+///
+/// Home Assistant may be down at startup or restart at any time. A failed run
+/// keeps its updates (newest per characteristic) and is retried with backoff,
+/// merging whatever arrives meanwhile, until HA answers again.
 pub async fn run(settings: Settings, mqtt: AsyncClient, mut rx: Receiver<EnergyUpdate>) {
     let (Some(url), Some(token)) = (settings.ha_url.as_deref(), settings.ha_token.as_deref())
     else {
@@ -117,17 +126,93 @@ pub async fn run(settings: Settings, mqtt: AsyncClient, mut rx: Receiver<EnergyU
         settings.mqtt.clone(),
     );
 
-    // Batch updates that arrive together (a poll delivers all of them at once).
-    while let Some(first) = rx.recv().await {
-        let mut batch = vec![first];
-        tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut pending = Pending::default();
+    let mut backoff = Backoff::new(Duration::from_secs(5), Duration::from_secs(300));
+    let mut failing = false;
+    loop {
+        if pending.is_empty() {
+            let Some(first) = rx.recv().await else { return };
+            pending.push(first);
+            // Batch updates that arrive together (a poll delivers all at once).
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
         while let Ok(u) = rx.try_recv() {
-            batch.push(u);
+            pending.push(u);
         }
-        if let Err(e) = importer.process(&batch).await {
-            warn!(error = %e, "energy statistics update failed; retrying on the next update");
-            importer.forget();
+        let batch = pending.take();
+        match importer.process(&batch).await {
+            Ok(()) => {
+                if failing {
+                    info!("Home Assistant reachable again; energy statistics resumed");
+                }
+                failing = false;
+                backoff.reset();
+            }
+            Err(e) => {
+                failing = true;
+                importer.forget();
+                for u in batch {
+                    pending.push_old(u);
+                }
+                let delay = backoff.next_delay();
+                warn!(
+                    error = %format!("{e:#}"),
+                    retry_in_s = delay.as_secs(),
+                    "energy statistics update failed (is Home Assistant up?)"
+                );
+                // Keep collecting updates while waiting.
+                let wait = tokio::time::sleep(delay);
+                tokio::pin!(wait);
+                loop {
+                    tokio::select! {
+                        _ = &mut wait => break,
+                        u = rx.recv() => match u {
+                            Some(u) => pending.push(u),
+                            None => return,
+                        },
+                    }
+                }
+            }
         }
+    }
+}
+
+/// Updates not yet processed: the newest one per characteristic, in order.
+#[derive(Default)]
+struct Pending {
+    updates: Vec<EnergyUpdate>,
+}
+
+impl Pending {
+    fn is_empty(&self) -> bool {
+        self.updates.is_empty()
+    }
+
+    fn position(&self, u: &EnergyUpdate) -> Option<usize> {
+        self.updates.iter().position(|p| {
+            p.device_id == u.device_id
+                && p.embedded_id == u.embedded_id
+                && p.char_name == u.char_name
+        })
+    }
+
+    /// Add a new update; it replaces an older one of the same characteristic.
+    fn push(&mut self, u: EnergyUpdate) {
+        if let Some(i) = self.position(&u) {
+            self.updates.remove(i);
+        }
+        self.updates.push(u);
+    }
+
+    /// Put back an update of a failed run, unless a newer one arrived.
+    fn push_old(&mut self, u: EnergyUpdate) {
+        if self.position(&u).is_none() {
+            self.updates.insert(0, u);
+        }
+    }
+
+    fn take(&mut self) -> Vec<EnergyUpdate> {
+        std::mem::take(&mut self.updates)
     }
 }
 
@@ -567,23 +652,34 @@ struct HaConn {
 }
 
 impl HaConn {
+    /// Connect and authenticate. A dead or half-open HA fails within
+    /// [`HA_CONNECT_TIMEOUT`] instead of hanging the importer.
     async fn connect(url: &str, token: &str) -> Result<Self> {
-        let (mut ws, _) = tokio_tungstenite::connect_async(url)
-            .await
-            .context("HA WS connect")?;
-        expect_type(&mut ws, "auth_required").await?;
-        ws.send(Message::Text(
-            json!({"type": "auth", "access_token": token}).to_string(),
-        ))
-        .await?;
-        expect_type(&mut ws, "auth_ok")
-            .await
-            .context("HA auth (check HA_TOKEN)")?;
-        Ok(Self { ws, id: 0 })
+        with_timeout(HA_CONNECT_TIMEOUT, "HA WS connect", async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(url)
+                .await
+                .context("HA WS connect")?;
+            expect_type(&mut ws, "auth_required").await?;
+            ws.send(Message::Text(
+                json!({"type": "auth", "access_token": token}).to_string(),
+            ))
+            .await?;
+            expect_type(&mut ws, "auth_ok")
+                .await
+                .context("HA auth (check HA_TOKEN)")?;
+            Ok(Self { ws, id: 0 })
+        })
+        .await
     }
 
-    /// Send one command and return its `result`; error if HA rejects it.
-    async fn call(&mut self, mut msg: Value) -> Result<Value> {
+    /// Send one command and return its `result`; error if HA rejects it or
+    /// does not answer within [`HA_CALL_TIMEOUT`].
+    async fn call(&mut self, msg: Value) -> Result<Value> {
+        let kind = msg["type"].as_str().unwrap_or_default().to_string();
+        with_timeout(HA_CALL_TIMEOUT, &format!("HA {kind}"), self.call_inner(msg)).await
+    }
+
+    async fn call_inner(&mut self, mut msg: Value) -> Result<Value> {
         self.id += 1;
         let id = self.id;
         msg["id"] = json!(id);
@@ -784,7 +880,7 @@ impl HaConn {
 
 async fn expect_type(ws: &mut Ws, want: &str) -> Result<()> {
     while let Some(item) = ws.next().await {
-        let Ok(Message::Text(text)) = item else {
+        let Message::Text(text) = item.context("HA WS read")? else {
             continue;
         };
         if let Ok(v) = serde_json::from_str::<Value>(&text) {
@@ -842,6 +938,36 @@ mod tests {
         assert_eq!(
             map["onecta_fe26-69a4_meter_consumption_heating"],
             "sensor.bar_consumption_heating"
+        );
+    }
+
+    #[test]
+    fn pending_keeps_newest_per_characteristic() {
+        let u = |dev: &str, ch: &str, v: i64| EnergyUpdate {
+            device_id: dev.into(),
+            embedded_id: "climateControl".into(),
+            char_name: ch.into(),
+            data: json!(v),
+        };
+        let mut p = Pending::default();
+        p.push(u("a", "consumptionData", 1));
+        p.push(u("b", "consumptionData", 1));
+        p.push(u("a", "consumptionData", 2));
+        let failed = p.take();
+        assert_eq!(failed.len(), 2);
+        // A newer update arrives while the failed run waits for its retry.
+        p.push(u("a", "consumptionData", 3));
+        for f in failed {
+            p.push_old(f);
+        }
+        let got: Vec<(String, Value)> = p
+            .take()
+            .into_iter()
+            .map(|u| (u.device_id, u.data))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("b".to_string(), json!(1)), ("a".to_string(), json!(3))]
         );
     }
 

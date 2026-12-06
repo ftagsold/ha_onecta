@@ -6,10 +6,15 @@
 //! reads back the authorization code. PKCE and the token exchange stay in
 //! `auth.rs`.
 
+use std::time::Duration;
+
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use tokio::process::Command;
 use tracing::{debug, info};
+
+/// Upper bound for one complete browser login.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Deserialize)]
 struct LoginOutput {
@@ -55,9 +60,11 @@ pub async fn headless_login(
         }
     }
 
-    let output = cmd
-        .output()
+    // A hung browser must not block authentication forever; dropping the
+    // future kills the child (`kill_on_drop`).
+    let output = tokio::time::timeout(LOGIN_TIMEOUT, cmd.output())
         .await
+        .map_err(|_| anyhow!("browser login timed out after {}s", LOGIN_TIMEOUT.as_secs()))?
         .context("spawning the browser login engine (is node installed?)")?;
     for line in String::from_utf8_lossy(&output.stderr).lines() {
         debug!(target: "browser", "{line}");

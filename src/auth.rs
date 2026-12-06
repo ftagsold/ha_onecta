@@ -19,10 +19,11 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
 use crate::config::{AuthMode, DaikinConfig, Settings};
+use crate::retry::Backoff;
 
 /// The OIDC endpoints we use (static, or from the well-known document).
 #[derive(Clone, Debug, Deserialize)]
@@ -107,6 +108,28 @@ pub struct Authenticator {
     discovery: Discovery,
     tokens: TokenSet,
     store_path: String,
+    settings: Settings,
+    /// Earliest time for the next full (browser) login after a failed one.
+    next_login: Option<Instant>,
+    login_backoff: Backoff,
+}
+
+/// The IdP answered and refused the grant (expired / revoked refresh token,
+/// bad code). Retrying the same grant cannot succeed; a full login is needed.
+/// Any other token error (network, timeout, 5xx) is transient.
+#[derive(Debug)]
+pub struct TokenRejected(pub String);
+
+impl std::fmt::Display for TokenRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "token endpoint rejected the grant: {}", self.0)
+    }
+}
+
+impl std::error::Error for TokenRejected {}
+
+fn is_rejected(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<TokenRejected>().is_some()
 }
 
 impl Authenticator {
@@ -121,6 +144,9 @@ impl Authenticator {
             discovery,
             tokens,
             store_path: settings.token_store_path.clone(),
+            settings: settings.clone(),
+            next_login: None,
+            login_backoff: Backoff::new(Duration::from_secs(300), Duration::from_secs(3600)),
         })
     }
 
@@ -133,34 +159,93 @@ impl Authenticator {
     }
 
     /// Return a valid access token, refreshing if it is expired or about to expire.
+    ///
+    /// If the IdP rejects the refresh token (expired / revoked) a headless
+    /// daemon logs in again on its own, at most once per login backoff, so a
+    /// long outage never needs a restart. Transient errors are returned as-is
+    /// for the caller to retry later.
     pub async fn access_token(&mut self) -> Result<String> {
         if self.tokens.is_fresh(60) {
             return Ok(self.tokens.access_token.clone());
         }
-        self.refresh().await?;
+        // Another process (interactive bootstrap) may have renewed the store.
+        self.reload_tokens();
+        if self.tokens.is_fresh(60) {
+            return Ok(self.tokens.access_token.clone());
+        }
+        match self.refresh().await {
+            Ok(()) => {}
+            Err(e) if is_rejected(&e) || self.tokens.refresh_token.is_none() => {
+                if self.settings.auth_mode != AuthMode::Headless {
+                    return Err(e.context("re-login required (AUTH_MODE=interactive)"));
+                }
+                warn!(error = %e, "refresh token unusable; performing a full login");
+                self.full_login().await?;
+            }
+            Err(e) => return Err(e),
+        }
         Ok(self.tokens.access_token.clone())
     }
 
+    /// Mark the access token stale (the API answered 401), so the next
+    /// [`Self::access_token`] refreshes it.
+    pub fn invalidate(&mut self) {
+        self.tokens.expires_at = 0;
+    }
+
     /// Bootstrap tokens when none are persisted, using the configured [`AuthMode`].
-    pub async fn bootstrap(&mut self, settings: &Settings) -> Result<()> {
+    ///
+    /// A stored refresh token is tried first. Only when the IdP rejects it is a
+    /// full login started; if the IdP is unreachable the error is returned so
+    /// the caller retries later, instead of a needless browser login.
+    pub async fn bootstrap(&mut self) -> Result<()> {
         if self.tokens.is_fresh(60) {
             return Ok(());
         }
         if self.tokens.refresh_token.is_some() {
-            // Try refresh first; fall through to a full login on failure.
-            if self.refresh().await.is_ok() {
-                return Ok(());
+            match self.refresh().await {
+                Ok(()) => return Ok(()),
+                Err(e) if is_rejected(&e) => {
+                    warn!(error = %e, "stored refresh token rejected; performing a full login");
+                }
+                Err(e) => return Err(e.context("refreshing the stored token")),
             }
-            warn!("stored refresh token rejected; performing a full login");
         }
+        self.full_login().await
+    }
 
-        let (code, verifier) = match settings.auth_mode {
-            AuthMode::Interactive => self.login_interactive().await?,
-            AuthMode::Headless => self.login_headless(settings).await?,
-        };
-        self.exchange_code(&code, &verifier).await?;
-        info!("obtained initial token set");
-        Ok(())
+    /// Full login using the configured [`AuthMode`], rate-limited after
+    /// failures so a broken login never hammers the IdP (CAPTCHA risk).
+    async fn full_login(&mut self) -> Result<()> {
+        if let Some(at) = self.next_login {
+            let now = Instant::now();
+            if at > now {
+                bail!(
+                    "login failed recently; next attempt in {}s",
+                    (at - now).as_secs()
+                );
+            }
+        }
+        let result = async {
+            let (code, verifier) = match self.settings.auth_mode {
+                AuthMode::Interactive => self.login_interactive().await?,
+                AuthMode::Headless => self.login_headless().await?,
+            };
+            self.exchange_code(&code, &verifier).await
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                self.next_login = None;
+                self.login_backoff.reset();
+                info!("obtained new token set");
+                Ok(())
+            }
+            Err(e) => {
+                self.next_login = Some(Instant::now() + self.login_backoff.next_delay());
+                Err(e)
+            }
+        }
     }
 
     /// Build the full authorization URL for a given PKCE challenge and state.
@@ -203,7 +288,8 @@ impl Authenticator {
     }
 
     /// Headless bootstrap: drive the hosted Daikin/Gigya login in a browser.
-    async fn login_headless(&self, settings: &Settings) -> Result<(String, String)> {
+    async fn login_headless(&self) -> Result<(String, String)> {
+        let settings = &self.settings;
         crate::browser::headless_login(
             &self.discovery.authorization_endpoint,
             &self.cfg.client_id,
@@ -261,6 +347,11 @@ impl Authenticator {
             .context("token endpoint request failed")?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
+        // 400/401: the grant itself is refused (invalid_grant & co.).
+        if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNAUTHORIZED
+        {
+            return Err(TokenRejected(format!("{status}: {body}")).into());
+        }
         if !status.is_success() {
             bail!("token endpoint returned {status}: {body}");
         }

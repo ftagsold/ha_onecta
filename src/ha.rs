@@ -64,8 +64,9 @@ impl HaBridge {
         }
     }
 
-    /// Called on every (re)connect: mark online, subscribe to all command
-    /// topics with one wildcard, publish the diagnostics device, and forget
+    /// Called on every (re)connect and whenever Home Assistant comes online:
+    /// mark online, subscribe to all command topics with one wildcard and to
+    /// HA's status topic, publish the diagnostics device, and forget
     /// what was discovered so the next sync republishes every config (the
     /// broker may have lost its retained messages).
     pub async fn announce_online(&mut self) -> Result<()> {
@@ -80,6 +81,10 @@ impl HaBridge {
             .await?;
         let commands = format!("{}/+/+/+/set", self.cfg.base_topic);
         self.mqtt.subscribe(commands, QoS::AtLeastOnce).await?;
+        // HA's birth message: HA (re)started and needs everything again.
+        self.mqtt
+            .subscribe(ha_status_topic(&self.cfg), QoS::AtLeastOnce)
+            .await?;
         self.publish_bridge_diagnostics().await?;
         self.set_problem(false, "ok").await?;
         Ok(())
@@ -451,6 +456,11 @@ pub async fn remove_period_sensor(
             .await?;
     }
     Ok(())
+}
+
+/// Home Assistant's own online/offline topic (birth / last-will message).
+pub fn ha_status_topic(cfg: &MqttConfig) -> String {
+    format!("{}/status", cfg.discovery_prefix)
 }
 
 fn availability_topic(cfg: &MqttConfig) -> String {

@@ -9,6 +9,13 @@
 //!   * WebSocket push ([`ws`]) — real-time state updates.
 //!   * statistics importer ([`ha_stats`]) — energy history -> HA long-term stats.
 //!   * main loop — periodic REST reconcile poll.
+//!
+//! Resilience: every dependency may be down at startup or vanish later. MQTT,
+//! the Onecta WebSocket, Home Assistant (statistics) and the IdP each
+//! reconnect on their own with backoff ([`retry::Backoff`]); nothing needs a
+//! restart. HA's birth message (`homeassistant/status` = `online`) triggers a
+//! full republish. Should a task die anyway (a bug), the process exits
+//! non-zero so the container restart policy brings it back clean.
 
 mod api;
 mod auth;
@@ -18,6 +25,7 @@ mod ha;
 mod ha_stats;
 mod meters;
 mod model;
+mod retry;
 mod stats_plan;
 mod ws;
 
@@ -27,12 +35,14 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
 use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 use crate::api::ApiClient;
 use crate::auth::Authenticator;
 use crate::config::Settings;
 use crate::ha::HaBridge;
+use crate::retry::Backoff;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -88,26 +98,48 @@ async fn main() -> Result<()> {
     let connected = Arc::new(Notify::new());
     let resync = Arc::new(Notify::new());
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<rumqttc::Publish>();
+    // Long-running tasks. None of them ends on its own: if one does (panic),
+    // the process exits so the container restarts it in a clean state.
+    let mut tasks: JoinSet<&'static str> = JoinSet::new();
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
 
     // MQTT event loop. Must never wait on the bridge lock: while it is not
     // polling, nobody drains the client's request queue, and a sync holding
-    // the lock would block forever once that queue is full.
+    // the lock would block forever once that queue is full. Polling again
+    // after an error reconnects; the broker may be down for any length of time.
     {
         let connected = connected.clone();
-        tokio::spawn(async move {
+        let ha_status = ha::ha_status_topic(&settings.mqtt);
+        tasks.spawn(async move {
+            let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
             loop {
                 match eventloop.poll().await {
                     Ok(Event::Incoming(Packet::ConnAck(_))) => {
                         info!("connected to MQTT broker");
+                        backoff.reset();
                         connected.notify_one();
+                    }
+                    Ok(Event::Incoming(Packet::Publish(p))) if p.topic == ha_status => {
+                        // A retained copy arrives with every subscribe; only a
+                        // live birth message means HA has just (re)started.
+                        if !p.retain && p.payload.as_ref() == b"online" {
+                            info!("Home Assistant came online; republishing everything");
+                            connected.notify_one();
+                        }
                     }
                     Ok(Event::Incoming(Packet::Publish(p))) => {
                         let _ = cmd_tx.send(p);
                     }
                     Ok(_) => {}
                     Err(e) => {
-                        warn!(error = %e, "MQTT event loop error; reconnecting");
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        let delay = backoff.next_delay();
+                        warn!(
+                            error = %e,
+                            retry_in_ms = delay.as_millis() as u64,
+                            "MQTT connection error; reconnecting"
+                        );
+                        tokio::time::sleep(delay).await;
                     }
                 }
             }
@@ -118,7 +150,7 @@ async fn main() -> Result<()> {
     {
         let bridge = bridge.clone();
         let resync = resync.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             loop {
                 connected.notified().await;
                 if let Err(e) = bridge.lock().await.announce_online().await {
@@ -132,12 +164,13 @@ async fn main() -> Result<()> {
     // HA commands -> Onecta PATCH, in arrival order.
     {
         let bridge = bridge.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             while let Some(p) = cmd_rx.recv().await {
                 if let Err(e) = HaBridge::handle_command(&bridge, &p.topic, &p.payload).await {
-                    warn!(topic = %p.topic, error = %e, "command failed");
+                    warn!(topic = %p.topic, error = %format!("{e:#}"), "command failed");
                 }
             }
+            "command handler"
         });
     }
 
@@ -145,12 +178,17 @@ async fn main() -> Result<()> {
     // in Home Assistant (bridge "problem" sensor) instead of crash-looping. A
     // refresh token written by a separate interactive bootstrap (sharing the
     // /data volume) is picked up on the next attempt.
-    let mut backoff = Duration::from_secs(5);
+    let mut backoff = Backoff::new(Duration::from_secs(5), Duration::from_secs(600));
     loop {
-        let result = {
+        let attempt = async {
             let mut a = auth.lock().await;
             a.reload_tokens();
-            a.bootstrap(&settings).await
+            a.bootstrap().await
+        };
+        let result = tokio::select! {
+            r = attempt => r,
+            _ = &mut shutdown => return Ok(()),
+            Some(t) = tasks.join_next() => return Err(task_died(t)),
         };
         match result {
             Ok(()) => {
@@ -159,17 +197,22 @@ async fn main() -> Result<()> {
                 break;
             }
             Err(e) => {
-                error!(error = %e, "authentication failed; retrying");
+                let delay = backoff.next_delay();
+                error!(
+                    error = %format!("{e:#}"),
+                    retry_in_s = delay.as_secs(),
+                    "authentication failed; retrying"
+                );
                 let _ = bridge
                     .lock()
                     .await
-                    .set_problem(true, &format!("auth: {e}"))
+                    .set_problem(true, &format!("auth: {e:#}"))
                     .await;
                 tokio::select! {
-                    _ = tokio::time::sleep(backoff) => {}
-                    _ = shutdown_signal() => return Ok(()),
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = &mut shutdown => return Ok(()),
+                    Some(t) = tasks.join_next() => return Err(task_died(t)),
                 }
-                backoff = (backoff * 2).min(Duration::from_secs(600));
             }
         }
     }
@@ -177,28 +220,35 @@ async fn main() -> Result<()> {
     // Energy data -> statistics importer: every WebSocket push, plus every
     // reconcile poll (the first one is the startup import).
     let (stats_tx, stats_rx) = mpsc::channel(256);
-    tokio::spawn(ws::run(
-        settings.daikin.ws_base.clone(),
-        auth.clone(),
-        bridge.clone(),
-        stats_tx.clone(),
-    ));
-    tokio::spawn(ha_stats::run(
-        settings.clone(),
-        mqtt_client.clone(),
-        stats_rx,
-    ));
+    {
+        let ws = ws::run(
+            settings.daikin.ws_base.clone(),
+            auth.clone(),
+            bridge.clone(),
+            stats_tx.clone(),
+        );
+        tasks.spawn(async move {
+            ws.await;
+            "Onecta websocket"
+        });
+    }
+    {
+        let stats = ha_stats::run(settings.clone(), mqtt_client.clone(), stats_rx);
+        tasks.spawn(async move {
+            stats.await;
+            "statistics importer"
+        });
+    }
 
     // Main loop: periodic reconcile poll + immediate resync on (re)connect.
     let mut interval = tokio::time::interval(settings.poll_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
     loop {
         tokio::select! {
             _ = interval.tick() => sync_once(&api, &bridge, &stats_tx).await,
             _ = resync.notified() => sync_once(&api, &bridge, &stats_tx).await,
             _ = &mut shutdown => break,
+            Some(t) = tasks.join_next() => return Err(task_died(t)),
         }
     }
 
@@ -216,6 +266,14 @@ async fn main() -> Result<()> {
     // Give the event loop a moment to flush both requests.
     tokio::time::sleep(Duration::from_millis(500)).await;
     Ok(())
+}
+
+/// Error for a long-running task that ended: it never should.
+fn task_died(result: Result<&'static str, tokio::task::JoinError>) -> anyhow::Error {
+    match result {
+        Ok(name) => anyhow::anyhow!("{name} task ended unexpectedly; exiting for a clean restart"),
+        Err(e) => anyhow::anyhow!("task failed: {e}; exiting for a clean restart"),
+    }
 }
 
 /// Resolves on Ctrl-C or SIGTERM (`podman stop` / `docker stop`).
@@ -269,8 +327,12 @@ async fn sync_once(
             }
         }
         Err(e) => {
-            error!(error = %e, "failed to fetch devices");
-            let _ = bridge.lock().await.set_problem(true, &e.to_string()).await;
+            error!(error = %format!("{e:#}"), "failed to fetch devices");
+            let _ = bridge
+                .lock()
+                .await
+                .set_problem(true, &format!("{e:#}"))
+                .await;
         }
     }
 }

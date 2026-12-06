@@ -404,6 +404,23 @@ systemctl --user daemon-reload
 systemctl --user start ha-onecta
 ```
 
+## Reconnects
+
+Every dependency can be down when the bridge starts, or disappear later. The
+bridge waits and reconnects on its own; no restart is needed.
+
+| Dependency | Behaviour |
+|---|---|
+| MQTT broker | reconnect with backoff 1 s → 30 s; on connect: republish discovery, state, resync |
+| Home Assistant restart | HA's birth message (`homeassistant/status` = `online`) triggers a full republish |
+| Home Assistant API (energy statistics) | 20 s connect / 120 s call timeouts; failed runs keep their data and retry with backoff 5 s → 5 min |
+| Onecta REST | up to 3 tries for network errors, 5xx and 401 (token refreshed first) |
+| Onecta WebSocket | ping every 30 s, reconnect after 90 s without traffic; backoff 5 s → 5 min |
+| Daikin login | refresh token retried on network errors; a full login only when the IdP rejects it, then at most every 5 min → 1 h; browser login capped at 5 min |
+
+If an internal task ever dies, the process exits non-zero and the container
+restart policy (`restart: unless-stopped` / `Restart=always`) starts it again.
+
 ## Development
 
 ```bash
@@ -414,7 +431,8 @@ cargo build --release
 
 | Path | Purpose |
 |---|---|
-| `src/main.rs` | task wiring, auth retry loop, shutdown |
+| `src/main.rs` | task wiring, auth retry loop, task supervision, shutdown |
+| `src/retry.rs` | backoff and timeout helpers |
 | `src/config.rs` | env configuration, embedded app client |
 | `src/auth.rs` | OIDC + PKCE, token refresh and persistence |
 | `src/browser.rs` | runs the headless login engine |
